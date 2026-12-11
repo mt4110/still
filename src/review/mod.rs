@@ -5,7 +5,11 @@ pub mod cleanup_history;
 #[cfg(all(feature = "desktop", any(target_os = "macos", target_os = "windows")))]
 pub mod desktop;
 pub mod docker;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod file_trash;
 mod filesystem;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod keep;
 #[cfg(target_os = "macos")]
 pub(crate) use filesystem::recovery::run as recover_stage;
 mod git;
@@ -13,6 +17,8 @@ mod history;
 pub(crate) use history::run as review_history;
 mod inventory;
 pub mod kube;
+#[cfg(unix)]
+pub(crate) mod malware;
 mod message;
 mod profile;
 #[cfg(all(feature = "desktop", target_os = "macos"))]

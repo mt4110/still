@@ -3,7 +3,7 @@
 `still` is designed around strict safety invariants. These are not just guidelines but hard constraints enforced by the system structure.
 
 The invariants below cover the Library scan and Plan workflow. The development storage
-explorer uses a separate `review` workflow. An inspection root grants read access only.
+explorer uses a separate `review` workflow. An inspection root grants read access. The Mac file list can separately grant explicit session-scoped permission to move selected files to Trash within a home-directory inspection root.
 Permanent removal requires a configured `--cleanup-root`, verification of the selected
 output tree, and explicit confirmation in the explorer. Before removal, still checks the
 same evidence again and stages the output beside its original path on the same filesystem.

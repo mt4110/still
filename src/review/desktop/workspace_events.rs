@@ -199,6 +199,21 @@ unsafe extern "C" fn receive(
 }
 
 impl Changes {
+    pub(super) fn item(&mut self, root: &Path, path: &Path, folder: bool, created: bool) {
+        self.record(
+            root,
+            path,
+            if folder { ITEM_IS_DIR } else { 0 }
+                | if created { CREATED } else { REMOVED_OR_RENAMED },
+        );
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.directories.extend(other.directories);
+        self.renamed_or_created.extend(other.renamed_or_created);
+        self.rescan |= other.rescan || self.directories.len() > MAX_DIRS;
+    }
+
     fn record(&mut self, root: &Path, path: &Path, flags: u32) {
         if self.rescan || flags & HISTORY_DONE != 0 {
             return;
@@ -262,6 +277,7 @@ mod tests {
         };
         let previous = artifacts::file_candidates(&initial, &policy);
         assert_eq!(previous.len(), 1);
+        let matches = inventory::scan(&root, 2, Some("project"))?.matches;
         fs::rename(&output, parent.join("moved-outside-the-workspace"))?;
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut changed = BTreeSet::new();
@@ -290,10 +306,13 @@ mod tests {
             &policy,
             &previous,
             Some(&rules),
-            vec![],
+            matches,
         )?;
         assert!(update.files.is_empty());
         assert!(update.directories.row(&output).is_none());
+        assert_eq!(update.matches.len(), 1);
+        assert_eq!(update.matches[0].path, root.join("project"));
+        assert_eq!(update.matches[0].usage.logical_bytes, 0);
         assert_eq!(
             update.directories.row(&root).unwrap().usage.logical_bytes,
             0

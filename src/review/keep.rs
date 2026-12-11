@@ -1,6 +1,6 @@
 //! Explicit user choices for the Mac workspace cleanup flow. A kept path
 //! protects both its contents and any candidate whose removal would include it.
-use super::{display, Message};
+use super::{inventory::display, message::Message};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

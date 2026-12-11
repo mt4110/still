@@ -1,15 +1,19 @@
 use super::{bytes, inventory};
+mod application;
+mod criteria;
+mod filesystem;
 use crate::cli::{ListFormat, StaleArgs, StaleSort};
-use anyhow::{bail, Context, Result};
-use ignore::{WalkBuilder, WalkState};
+use anyhow::{Context, Result};
+use application::{Batch, Matches, Order};
+pub(super) use criteria::AgeBasis;
+use criteria::Criteria;
 use serde::Serialize;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
-use std::ffi::OsStr;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::Path;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 #[derive(Serialize)]
 pub(super) struct Candidate {
@@ -36,6 +40,9 @@ pub(super) struct Report {
     pub omitted: usize,
     pub skipped: usize,
     pub unknown_age: usize,
+    pub checked: usize,
+    pub below_minimum: usize,
+    pub too_recent: usize,
 }
 
 impl Report {
@@ -48,64 +55,30 @@ impl Report {
     }
 }
 
-const ORDERS: [StaleSort; 3] = [StaleSort::Size, StaleSort::Modified, StaleSort::Created];
-
-// The heap evicts its greatest entry. Unknown dates sort after all known dates.
-type Match = (
-    (bool, Option<SystemTime>),
-    Reverse<u64>,
-    SystemTime,
-    PathBuf,
-    Dates,
-);
-
-impl StaleSort {
-    fn key(self, dates: &Dates) -> (bool, Option<SystemTime>) {
-        let date = match self {
-            Self::Size => return (false, None),
-            Self::Modified => dates.modified,
-            Self::Created => dates.created,
-        };
-        (date.is_none(), date)
+impl From<StaleSort> for Order {
+    fn from(order: StaleSort) -> Self {
+        match order {
+            StaleSort::Size => Self::Size,
+            StaleSort::Modified => Self::Modified,
+            StaleSort::Created => Self::Created,
+        }
     }
-}
-
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Dates {
-    modified: Option<SystemTime>,
-    accessed: Option<SystemTime>,
-    created: Option<SystemTime>,
-}
-
-impl Dates {
-    fn last_activity(&self) -> Option<SystemTime> {
-        [self.modified, self.accessed, self.created]
-            .into_iter()
-            .flatten()
-            .max()
-    }
-}
-
-fn meaningful_date(value: std::io::Result<SystemTime>) -> Option<SystemTime> {
-    // Reproducible archives can normalize timestamps to the epoch or one
-    // second after it. Neither value is evidence of recent or old use.
-    value
-        .ok()
-        .filter(|time| *time >= UNIX_EPOCH + Duration::from_secs(86_400))
-}
-
-#[derive(Default)]
-struct Matches {
-    ranked: [BinaryHeap<Match>; 3],
-    total: usize,
-    skipped: usize,
-    unknown_age: usize,
 }
 
 #[derive(Clone, Copy)]
 enum ScanMode {
     Cli,
-    Personal { include_outputs: bool },
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "desktop", any(target_os = "macos", target_os = "windows"))
+        )),
+        allow(dead_code)
+    )]
+    Personal {
+        include_outputs: bool,
+        basis: AgeBasis,
+    },
 }
 
 pub(super) fn scan(
@@ -124,13 +97,17 @@ pub(super) fn scan_personal(
     min_mib: u64,
     sort: StaleSort,
     include_outputs: bool,
+    basis: AgeBasis,
 ) -> Result<Report> {
     scan_scope(
         root,
         days,
         min_mib,
         sort,
-        ScanMode::Personal { include_outputs },
+        ScanMode::Personal {
+            include_outputs,
+            basis,
+        },
     )
 }
 
@@ -155,137 +132,63 @@ fn scan_under(
     sort: StaleSort,
     mode: ScanMode,
 ) -> Result<Report> {
-    let exclude_outputs = matches!(
-        mode,
+    let (include_outputs, basis) = match mode {
+        ScanMode::Cli => (true, AgeBasis::LatestActivity),
         ScanMode::Personal {
-            include_outputs: false
-        }
-    );
-    let root = inventory::home_scan_dir(home, root)?;
-    if root.strip_prefix(home)?.iter().any(excluded) {
-        bail!("Choose a folder under your home directory outside hidden or Library directories");
-    }
-    if exclude_outputs
-        && root
-            .ancestors()
-            .take_while(|p| *p != home)
-            .any(build_output)
-    {
-        bail!("Choose a personal folder. Inspect generated output in Workspace.");
-    }
+            include_outputs,
+            basis,
+        } => (include_outputs, basis),
+    };
+    let root = filesystem::scan_root(home, root, include_outputs)?;
     let minimum = min_mib
         .checked_mul(1024 * 1024)
         .context("Minimum size is too large")?;
+    let criteria = Criteria {
+        cutoff,
+        minimum,
+        basis,
+    };
     let matches = Mutex::new(Matches::default());
-    let mut walker = WalkBuilder::new(&root);
-    let scan_root = root.clone();
-    walker
-        .threads(std::thread::available_parallelism().map_or(1, |count| count.get().min(4)))
-        .standard_filters(false)
-        .follow_links(false)
-        .same_file_system(true)
-        .filter_entry(move |entry| entry.path() == scan_root || !excluded(entry.file_name()));
-    walker.build_parallel().run(|| {
-        let matches = &matches;
-        Box::new(move |item| {
-            let Ok(entry) = item else {
-                matches.lock().unwrap().skipped += 1;
-                return WalkState::Continue;
-            };
-            #[cfg(windows)]
-            if entry.file_type().is_some_and(|kind| kind.is_dir())
-                && fs::symlink_metadata(entry.path()).is_ok_and(|meta| inventory::is_link(&meta))
-            {
-                return WalkState::Skip;
-            }
-            // Marker checks can block on filesystem metadata. Perform them on
-            // the distributed directory workers rather than serially while a
-            // parent directory is scheduling all of its children.
-            if exclude_outputs
-                && entry.depth() != 0
-                && entry.file_type().is_some_and(|kind| kind.is_dir())
-                && build_output(entry.path())
-            {
-                return WalkState::Skip;
-            }
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                return WalkState::Continue;
-            }
-            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                matches.lock().unwrap().skipped += 1;
-                return WalkState::Continue;
-            };
-            if !metadata.is_file()
-                || inventory::is_link(&metadata)
-                || metadata.len() < minimum
-                || super::artifacts::protected(entry.path())
-            {
-                return WalkState::Continue;
-            }
-            let dates = Dates {
-                modified: meaningful_date(metadata.modified()),
-                accessed: meaningful_date(metadata.accessed()),
-                created: meaningful_date(metadata.created()),
-            };
-            let Some(activity) = dates.last_activity() else {
-                matches.lock().unwrap().unknown_age += 1;
-                return WalkState::Continue;
-            };
-            if activity <= cutoff {
-                let mut result = matches.lock().unwrap();
-                result.total += 1;
-                for (heap, order) in result.ranked.iter_mut().zip(ORDERS) {
-                    let key = order.key(&dates);
-                    let row = (
-                        key,
-                        Reverse(metadata.len()),
-                        activity,
-                        entry.path().to_owned(),
-                        dates,
-                    );
-                    if heap.len() < 100 {
-                        heap.push(row);
-                    } else if let Some(mut worst) = heap.peek_mut() {
-                        if row < *worst {
-                            *worst = row;
-                        }
-                    }
-                }
-            }
-            WalkState::Continue
-        })
+    filesystem::visit(&root, include_outputs, || {
+        let mut batch = Batch::new(&matches);
+        move |file| batch.observe(&criteria, file)
     });
     let Matches {
         ranked,
         total,
         skipped,
         unknown_age,
+        checked,
+        below_minimum,
+        too_recent,
     } = matches.into_inner().unwrap();
-    let ranked = ranked.map(BinaryHeap::into_sorted_vec);
+    let ranked = ranked.map(std::collections::BinaryHeap::into_sorted_vec);
     // A separate lsof per candidate delays results. The GUI reports that
     // open state was unchecked instead of waiting for those calls.
     let open_states: HashMap<_, _> = if matches!(mode, ScanMode::Personal { .. }) {
         HashMap::new()
     } else {
-        ranked[sort as usize]
+        ranked[Order::from(sort) as usize]
             .iter()
             .take(20)
-            .map(|(_, _, _, path, _)| (path.clone(), open_state(path.clone())))
+            .map(|(_, _, _, path, _)| (path.clone(), filesystem::open_state(path.clone())))
             .collect()
     };
     let mut alternate_orders = ranked.map(|rows| {
         rows.into_iter()
-            .map(|(_, Reverse(size), activity, path, dates)| Candidate {
-                path: inventory::display(&path),
-                created_at: dates.created.map(Into::into),
-                modified_at: dates.modified.map(Into::into),
-                accessed_at: dates.accessed.map(Into::into),
-                last_activity_at: activity.into(),
-                logical_bytes: size,
-                open_state: open_states.get(&path).copied().unwrap_or("not_checked"),
-                #[cfg(all(feature = "desktop", target_os = "macos"))]
-                native_path: path,
-            })
+            .map(
+                |(_, std::cmp::Reverse(size), activity, path, dates)| Candidate {
+                    path: inventory::display(&path),
+                    created_at: dates.created.map(Into::into),
+                    modified_at: dates.modified.map(Into::into),
+                    accessed_at: dates.accessed.map(Into::into),
+                    last_activity_at: dates.last_activity().unwrap_or(activity).into(),
+                    logical_bytes: size,
+                    open_state: open_states.get(&path).copied().unwrap_or("not_checked"),
+                    #[cfg(all(feature = "desktop", target_os = "macos"))]
+                    native_path: path,
+                },
+            )
             .collect()
     });
     let mut report = Report {
@@ -296,6 +199,9 @@ fn scan_under(
         order: StaleSort::Size,
         skipped,
         unknown_age,
+        checked,
+        below_minimum,
+        too_recent,
     };
     report.set_order(sort);
     Ok(report)
@@ -351,63 +257,74 @@ pub(super) fn date(time: Option<chrono::DateTime<chrono::Utc>>) -> String {
     )
 }
 
-// Generic names such as target and dist also occur in personal folders.
-fn build_output(dir: &Path) -> bool {
-    let Some(parent) = dir.parent() else {
-        return false;
-    };
-    match dir.file_name().and_then(OsStr::to_str) {
-        Some("target") => {
-            parent.join("Cargo.toml").is_file()
-                || (dir.join("CACHEDIR.TAG").is_file() && dir.join(".rustc_info.json").is_file())
-        }
-        Some("dist" | "build") => {
-            parent.join("package.json").is_file()
-                || parent.join("CMakeLists.txt").is_file()
-                || parent.join("build.gradle").is_file()
-                || parent.join("build.gradle.kts").is_file()
-        }
-        Some("__pycache__") => true,
-        _ => false,
-    }
-}
-
-fn excluded(name: &OsStr) -> bool {
-    name.to_string_lossy().starts_with('.')
-        || name.eq_ignore_ascii_case("Library")
-        || name == "node_modules"
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn open_state(path: PathBuf) -> &'static str {
-    use std::process::{Command, Stdio};
-    let program = if cfg!(target_os = "macos") {
-        "/usr/sbin/lsof"
-    } else {
-        "lsof"
-    };
-    match Command::new(program)
-        .args(["-nP", "-t", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) if !output.stdout.is_empty() => "currently_open",
-        Ok(output) if output.status.code() == Some(1) && output.stderr.is_empty() => {
-            "not_seen_open"
-        }
-        _ => "unknown",
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn open_state(_: PathBuf) -> &'static str {
-    "not_checked"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use criteria::meaningful_date;
+    use std::fs;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn recent_access_excludes_an_old_modification_only_in_activity_mode() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let now = SystemTime::now();
+        let file = fs::File::create(root.join("old-renewed.bin"))?;
+        file.set_len(128 * 1024 * 1024)?;
+        file.set_times(
+            fs::FileTimes::new()
+                .set_accessed(now)
+                .set_modified(now - Duration::from_secs(180 * 86_400)),
+        )?;
+        let cutoff = now - Duration::from_secs(90 * 86_400);
+        let latest = scan_under(&root, &root, cutoff, 100, StaleSort::Size, ScanMode::Cli)?;
+        assert!(latest.candidates.is_empty());
+        assert_eq!(
+            (latest.checked, latest.too_recent, latest.below_minimum),
+            (1, 1, 0)
+        );
+        let modified = scan_under(
+            &root,
+            &root,
+            cutoff,
+            100,
+            StaleSort::Size,
+            ScanMode::Personal {
+                include_outputs: true,
+                basis: AgeBasis::Modified,
+            },
+        )?;
+        assert_eq!(modified.candidates.len(), 1);
+        assert_eq!(modified.candidates[0].open_state, "not_checked");
+        assert!(
+            modified.candidates[0].last_activity_at > modified.candidates[0].modified_at.unwrap()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_selection_fails_but_unreadable_children_are_counted() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().canonicalize()?;
+        let blocked = home.join("blocked");
+        fs::create_dir(&blocked)?;
+        fs::write(home.join("visible"), b"candidate")?;
+        let original = fs::metadata(&blocked)?.permissions();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
+        let cutoff = SystemTime::now() + Duration::from_secs(600);
+        let selection = scan_under(&home, &blocked, cutoff, 0, StaleSort::Size, ScanMode::Cli);
+        let parent = scan_under(&home, &home, cutoff, 0, StaleSort::Size, ScanMode::Cli);
+        fs::set_permissions(&blocked, original)?;
+        assert!(selection.is_err());
+        let parent = parent?;
+        assert_eq!((parent.candidates.len(), parent.skipped), (1, 1));
+        Ok(())
+    }
 
     #[test]
     fn personal_scan_skips_confirmed_project_outputs_but_keeps_other_targets() -> Result<()> {
@@ -435,6 +352,7 @@ mod tests {
             StaleSort::Size,
             ScanMode::Personal {
                 include_outputs: false,
+                basis: AgeBasis::LatestActivity,
             },
         )?;
         let files: Vec<_> = report
@@ -452,7 +370,8 @@ mod tests {
             0,
             StaleSort::Size,
             ScanMode::Personal {
-                include_outputs: false
+                include_outputs: false,
+                basis: AgeBasis::LatestActivity,
             }
         )
         .is_err());
@@ -464,6 +383,7 @@ mod tests {
             StaleSort::Size,
             ScanMode::Personal {
                 include_outputs: true,
+                basis: AgeBasis::LatestActivity,
             },
         )?;
         let files: Vec<_> = included
@@ -490,6 +410,7 @@ mod tests {
             StaleSort::Size,
             ScanMode::Personal {
                 include_outputs: true,
+                basis: AgeBasis::LatestActivity,
             },
         )?;
         assert_eq!(selected.candidates.len(), 1);

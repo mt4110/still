@@ -632,7 +632,7 @@ impl App {
                 super::display(root)
             ));
         }
-        ui.small(text(ja, "ホームや別のフォルダの容量は読み取り専用で調査します。フォルダ選択では ⌘⇧G でパスを入力できます。掃除候補に含めるには「調査フォルダを追加…」を使ってください。", "Scanning home or another folder here is read-only. In the folder picker, press Shift-Command-G to enter a path. Use Add workspace to review cleanup candidates there."));
+        ui.small(text(ja, "フォルダ選択では ⌘⇧G でパスを入力できます。掃除候補に含めるには「調査フォルダを追加…」を使ってください。", "Press Shift-Command-G in the folder picker to enter a path. Use Add workspace to review cleanup candidates there."));
         if let Some(path) = chosen {
             self.start_browse_scan(ui.ctx(), path);
             return true;
@@ -647,12 +647,13 @@ impl App {
         false
     }
 
-    fn start_browse_scan(&mut self, ctx: &egui::Context, path: PathBuf) {
+    pub(super) fn start_browse_scan(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.job.is_some() {
             return;
         }
         match super::super::inventory::safe_dir(&path) {
             Ok(path) => {
+                self.scheduled_cleanup = None;
                 self.browse_root = Some(path);
                 self.home.requested_project = None;
                 self.browse_folders = true;
@@ -684,6 +685,7 @@ impl App {
             .context(
             text(self.japanese_reasons, "前回の場所がプロファイルから外れています。Open profile から調査先を選んでください。", "The previous workspace is no longer in the profile. Choose a workspace from Open profile."),
         )?;
+        self.scheduled_cleanup = None;
         self.browse_folders = false;
         self.profile = profile;
         self.browse_root = None;

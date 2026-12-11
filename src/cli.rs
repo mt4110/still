@@ -28,6 +28,9 @@ pub enum Commands {
     Stale(StaleArgs),
     #[command(about = "Review Mac app storage, SDK versions, caches, and protected data")]
     AppStorage(AppStorageArgs),
+    #[cfg(unix)]
+    #[command(about = "Check selected files against known SHA-256 indicators locally")]
+    MalwareCheck(MalwareCheckArgs),
     #[cfg(target_os = "macos")]
     #[command(about = "Check one selected application's signed App Group declaration")]
     GroupLink(GroupLinkArgs),
@@ -46,6 +49,17 @@ pub enum Commands {
     Vault(VaultArgs),
     #[command(about = crate::lang::text().init)]
     Init,
+}
+
+#[cfg(unix)]
+#[derive(Args, Debug)]
+pub struct MalwareCheckArgs {
+    /// Known SHA-256 indicator in hexadecimal. Repeat for additional indicators.
+    #[arg(long, required = true, value_parser = crate::review::malware::parse_sha256)]
+    pub sha256: Vec<String>,
+    /// Regular files to read without executing, expanding, or uploading them.
+    #[arg(required = true)]
+    pub files: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "macos")]

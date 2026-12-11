@@ -7,12 +7,18 @@ description = "Local storage explorer and review-first cleanup tool"
 license-file = "LICENSE" # Source-available as requested
 
 [features]
-desktop = ["dep:eframe", "dep:rfd", "dep:wgpu"]
+desktop = ["dep:eframe", "dep:rfd", "dep:wgpu", "dep:objc2", "dep:objc2-foundation"]
+desktop-e2e = ["desktop"]
 
 [[bin]]
 name = "still-desktop"
 path = "src/bin/still-desktop.rs"
 required-features = ["desktop"]
+
+[[example]]
+name = "desktop-e2e"
+path = "examples/desktop-e2e.rs"
+required-features = ["desktop-e2e"]
 
 [dependencies]
 anyhow = "1.0"
@@ -37,11 +43,16 @@ trash = "3.2"
 uuid = { version = "1.6", features = ["v4", "serde"] }
 tempfile = "3.8"
 
+[dev-dependencies]
+syn = { version = "=2.0.111", features = ["full", "visit"] }
+
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 rfd = { version = "=0.17.2", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 eframe = { version = "=0.34.1", default-features = false, features = ["accesskit", "default_fonts", "glow"], optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSObject", "NSString", "NSURL"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

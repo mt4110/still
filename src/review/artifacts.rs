@@ -407,11 +407,7 @@ fn file_candidates_using(
                 .skip(1)
                 .any(|dir| cargo_roots.contains(dir))
     });
-    let mounts = policy
-        .docker_context
-        .as_deref()
-        .map(super::docker::bind_mount_paths)
-        .transpose();
+    let mounts = std::sync::OnceLock::new();
     let inspect = |row: &inventory::Row, producer: Producer, git_checked_parent: Option<&Path>| {
         if let Some(candidate) = cached(row, producer) {
             return candidate;
@@ -424,7 +420,12 @@ fn file_candidates_using(
             } else {
                 policy.review_path(&row.path)?
             };
-            let mount_paths = mounts.as_ref().map_err(|e| Message::new(
+            let mount_paths = mounts.get_or_init(|| policy
+                .docker_context
+                .as_deref()
+                .map(super::docker::bind_mount_paths)
+                .transpose())
+                .as_ref().map_err(|e| Message::new(
                 format!("Could not verify Docker bind mounts: {e:#}"),
                 "Docker に接続してマウント先を確認できませんでした。接続先を確認して再スキャンしてください。",
             ))?;
@@ -873,6 +874,11 @@ pub fn protected(path: &Path) -> bool {
         )
 }
 
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub(super) fn check_trash_directory(path: &Path) -> Result<()> {
+    walk_tree(path, |_| None, |_, _, _, _| Ok(()))
+}
+
 fn protected_name(name: &str) -> bool {
     matches!(
         name,
@@ -887,10 +893,13 @@ fn protected_name(name: &str) -> bool {
             | "id_ed25519"
             | ".docker"
             | ".colima"
+            | ".trash"
+            | ".trashes"
             | "docker.raw"
             | "docker.qcow2"
     ) || name.starts_with(".env.")
         || name.starts_with(".still-stage-")
+        || name.starts_with(".still-trash-")
 }
 
 fn regular_file(path: &Path) -> bool {

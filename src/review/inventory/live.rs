@@ -46,6 +46,7 @@ impl Snapshot {
         let mut queue = changed.clone();
         let mut refreshed = HashSet::new();
         let mut removed = HashSet::new();
+        let mut unreadable = Vec::new();
         let mut cached_children: HashMap<&Path, HashSet<&Path>> = HashMap::new();
         for path in self.raw.directories.keys() {
             if let Some(parent) = path.parent().filter(|p| changed.contains(*p)) {
@@ -73,11 +74,40 @@ impl Snapshot {
                     removed.insert(path);
                     continue;
                 }
+                Err(error)
+                    if path != root && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    unreadable.push((path.clone(), None));
+                    removed.insert(path);
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             };
             // Validate intermediate components before reading a dirty directory.
-            safe_dir(&path)?;
-            let entries = fs::read_dir(&path).with_context(|| display(&path))?;
+            let entries = match safe_dir(&path)
+                .and_then(|path| fs::read_dir(&path).with_context(|| display(&path)))
+            {
+                Ok(entries) => entries,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    removed.insert(path);
+                    continue;
+                }
+                Err(error)
+                    if path != root
+                        && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::PermissionDenied
+                        }) =>
+                {
+                    unreadable.push((path.clone(), metadata.modified().ok().map(Into::into)));
+                    removed.insert(path);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             refreshed.insert(path.clone());
             raw.cargo_marker_dirs.remove(&path);
             raw.directories.insert(
@@ -124,6 +154,16 @@ impl Snapshot {
             raw.directories.retain(|path, _| !was_removed(path));
             raw.cargo_marker_dirs.retain(|path| !was_removed(path));
         }
+        for (path, modified_at) in unreadable {
+            raw.directories.insert(
+                path,
+                Usage {
+                    modified_at,
+                    skipped: 1,
+                    ..Usage::default()
+                },
+            );
+        }
         // Ignore previous allocations from refreshed folders. Reattribute a
         // removed hard link's blocks to the next surviving link in scan order.
         let mut fresh_links = raw.hardlinks.split_off(prior_links);
@@ -150,6 +190,46 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_subtree_does_not_stop_other_finder_updates() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let denied = root.join("restricted");
+        let removed = root.join("project/output");
+        fs::create_dir_all(denied.join("nested"))?;
+        fs::write(denied.join("nested/data"), b"previous data")?;
+        fs::create_dir_all(&removed)?;
+        fs::write(removed.join("build"), b"previous output")?;
+        let (_, cached) = Snapshot::scan(&root, 2, None)?;
+        fs::rename(&removed, root.join("moved"))?;
+        let permissions = fs::metadata(&denied)?.permissions();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))?;
+        let result = cached.reconcile(
+            &root,
+            &BTreeSet::from([denied.clone(), removed.clone(), root.join("project")]),
+            &BTreeSet::new(),
+        );
+        fs::set_permissions(&denied, permissions)?;
+        let (actual, _) = result?;
+        assert!(actual.directories.iter().all(|row| row.path != removed));
+        if unsafe { libc::geteuid() } != 0 {
+            let row = actual
+                .directories
+                .iter()
+                .find(|row| row.path == denied)
+                .unwrap();
+            assert_eq!(row.usage.skipped, 1);
+            assert_eq!(row.usage.logical_bytes, 0);
+            assert!(actual
+                .directories
+                .iter()
+                .all(|row| row.path != denied.join("nested")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn reconcile_removal_matches_a_full_inventory_and_keeps_other_branches() -> Result<()> {
