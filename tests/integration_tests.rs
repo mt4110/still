@@ -13,6 +13,37 @@ fn run_still(args: &[&str], cwd: Option<&std::path::Path>) -> std::process::Outp
     cmd.output().expect("Failed to execute still binary")
 }
 
+#[cfg(unix)]
+#[test]
+fn malware_check_distinguishes_a_match_a_different_file_and_a_rejected_link() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::write(root.join("sample"), b"abc").unwrap();
+    fs::write(root.join("different"), b"other").unwrap();
+    std::os::unix::fs::symlink("sample", root.join("link")).unwrap();
+    let args = [
+        "malware-check",
+        "--sha256",
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+        "sample",
+        "different",
+    ];
+    let output = run_still(&args, Some(&root));
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        report,
+        "MATCH\t\"sample\"\nNO INDICATOR MATCH\t\"different\"\n"
+    );
+
+    let result = run_still(&[&args[..3], &["link"]].concat(), Some(&root));
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .contains("NOT CHECKED"));
+    assert_eq!(fs::read(root.join("sample")).unwrap(), b"abc");
+}
+
 #[test]
 fn test_workflow_scan_plan_apply_dryrun() {
     // Use a long-spelled temp directory on Windows; the runner's TEMP may be

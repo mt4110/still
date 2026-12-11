@@ -88,6 +88,9 @@ impl App {
             return;
         }
         self.scan = None;
+        self.workspace_watch = None;
+        self.scheduled_cleanup = None;
+        self.file_trash.close_workspace();
         self.browse_root = None;
         self.projects = Default::default();
         self.baseline = Default::default();
@@ -128,7 +131,7 @@ impl App {
         self.screen = screen;
     }
 
-    pub(super) fn desktop_shell(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn desktop_shell(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Compatibility with actions launched from the folder explorer.
         if self.show_stale_files {
@@ -163,9 +166,16 @@ impl App {
                     Screen::Apps,
                     Screen::OldFiles,
                 ] {
-                    if navigation(ui, screen, screen == self.screen, self.japanese_reasons)
-                        .clicked()
-                    {
+                    let response =
+                        navigation(ui, screen, screen == self.screen, self.japanese_reasons);
+                    #[cfg(feature = "desktop-e2e")]
+                    match screen {
+                        Screen::OldFiles => super::native_e2e::track(&response, "old-files"),
+                        Screen::Overview => super::native_e2e::track(&response, "overview"),
+                        Screen::Workspace => super::native_e2e::track(&response, "workspace"),
+                        _ => {}
+                    }
+                    if response.clicked() {
                         self.navigate(screen);
                     }
                 }
@@ -203,6 +213,28 @@ impl App {
                 ui.separator();
                 ui.add_space(14.0);
                 self.activity(ui);
+                self.file_trash_status(ui);
+                if let Some(scheduled) = &self.scheduled_cleanup {
+                    let due = scheduled.due.with_timezone(&chrono::Local).format("%H:%M");
+                    let count = scheduled.confirmation.items().len();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if self.japanese_reasons {
+                            format!("{due} に確認済みの {count} 件をゴミ箱へ移動")
+                        } else {
+                            format!("Move {count} reviewed items to Trash at {due}")
+                        });
+                        if ui
+                            .button(text(
+                                self.japanese_reasons,
+                                "予約を取り消す",
+                                "Cancel scheduled cleanup",
+                            ))
+                            .clicked()
+                        {
+                            self.scheduled_cleanup = None;
+                        }
+                    });
+                }
                 match self.screen {
                     Screen::Overview => self.show_home(ui),
                     Screen::Workspace => {
@@ -240,7 +272,7 @@ impl App {
                             self.sdk_page(ui);
                         }
                     }
-                    Screen::OldFiles => self.stale_dialog(&ctx, Some(ui)),
+                    Screen::OldFiles => self.stale_dialog(&ctx, Some(ui), frame),
                 }
             });
     }
@@ -301,6 +333,18 @@ impl App {
                                     self.marked.clear();
                                     self.rebuild();
                                     self.navigate(Screen::Workspace);
+                                    ui.close();
+                                }
+                                if self.scan.is_some()
+                                    && ui
+                                        .button(text(
+                                            self.japanese_reasons,
+                                            "最小化してバックグラウンドで続ける",
+                                            "Minimize and continue in background",
+                                        ))
+                                        .clicked()
+                                {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                                     ui.close();
                                 }
                                 if self.scan.is_some()

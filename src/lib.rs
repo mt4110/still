@@ -16,6 +16,16 @@ use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Commands};
 
+#[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+pub fn run_desktop_e2e(
+    root: &std::path::Path,
+    report: &std::path::Path,
+    system_trash: bool,
+    native_picker: bool,
+) -> Result<()> {
+    review::desktop::native_e2e::run(root, report, system_trash, native_picker)
+}
+
 pub fn launch_desktop(profile: Option<String>) -> Result<()> {
     #[cfg(all(feature = "desktop", any(target_os = "macos", target_os = "windows")))]
     return review::desktop::run(profile);
@@ -247,6 +257,8 @@ pub fn run_cli() -> Result<()> {
         Some(Commands::Kube(args)) => review::kube::run(args)?,
         Some(Commands::Stale(args)) => review::stale::run(args)?,
         Some(Commands::AppStorage(args)) => review::app_storage::run(args)?,
+        #[cfg(unix)]
+        Some(Commands::MalwareCheck(args)) => review::malware::run(args)?,
         #[cfg(target_os = "macos")]
         Some(Commands::GroupLink(args)) => review::app_storage::group_link::run(args)?,
         #[cfg(target_os = "macos")]

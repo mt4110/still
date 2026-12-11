@@ -1,5 +1,7 @@
 mod controls;
 mod external_cleanup;
+#[cfg(target_os = "macos")]
+mod file_trash;
 mod folder_index;
 mod help;
 #[cfg(target_os = "macos")]
@@ -10,10 +12,12 @@ mod icons;
 mod instance;
 mod item_menu;
 #[cfg(target_os = "macos")]
-mod keep;
+use super::keep;
 mod library_ui;
 #[cfg(target_os = "macos")]
 mod monitor;
+#[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+pub(crate) mod native_e2e;
 mod old_files;
 #[cfg(target_os = "macos")]
 mod projects;
@@ -341,6 +345,10 @@ impl TableRow {
 enum Outcome {
     Scan(Result<Scan>),
     #[cfg(target_os = "macos")]
+    FileTrash(file_trash::MoveResult),
+    #[cfg(target_os = "macos")]
+    FileRestore(file_trash::RestoreResult),
+    #[cfg(target_os = "macos")]
     WorkspaceUpdate(Result<scan::WorkspaceUpdate>),
     #[cfg(target_os = "macos")]
     HistoryLoad(Result<(PathBuf, Vec<super::history::HistoryPoint>)>),
@@ -386,32 +394,8 @@ struct Job {
     removing: bool,
     progress: Option<Arc<inventory::ScanProgress>>,
     review_progress: Option<Arc<scan::ReviewProgress>>,
-}
-
-struct StaleFiles {
-    sort: crate::cli::StaleSort,
-    root: Option<PathBuf>,
-    days: u16,
-    mib: u64,
-    include_outputs: bool,
-    query: String,
-    report: Option<stale::Report>,
-    error: String,
-}
-
-impl Default for StaleFiles {
-    fn default() -> Self {
-        Self {
-            sort: crate::cli::StaleSort::Size,
-            root: None,
-            days: 90,
-            mib: 100,
-            include_outputs: true,
-            query: String::new(),
-            report: None,
-            error: String::new(),
-        }
-    }
+    #[cfg(target_os = "macos")]
+    resume_list_focus: Option<egui::Id>,
 }
 
 #[derive(Default)]
@@ -447,11 +431,15 @@ struct App {
     inspection: Option<Vec<String>>,
     #[cfg(target_os = "macos")]
     workspace_watch: Option<workspace_events::Watch>,
+    #[cfg(target_os = "macos")]
+    file_trash: file_trash::Panel,
     #[cfg(not(target_os = "macos"))]
     next_presence_check: Option<std::time::Instant>,
     confirmation: Option<Confirmation>,
     #[cfg(target_os = "macos")]
     permanent_cleanup: bool,
+    #[cfg(target_os = "macos")]
+    scheduled_cleanup: Option<ScheduledCleanup>,
     external_review: Option<Result<external_cleanup::ExternalReview>>,
     external_receipt: Option<external_cleanup::ExternalReceipt>,
     confirmation_page: usize,
@@ -463,7 +451,17 @@ struct App {
     save_as: Option<String>,
     status: String,
     cleanup_receipt: Option<scan::CleanupReceipt>,
-    stale_files: StaleFiles,
+    stale_files: old_files::Panel,
+    #[cfg(target_os = "macos")]
+    workspace_focus_to_restore: Option<egui::Id>,
+    #[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+    e2e_folders: std::collections::VecDeque<native_e2e::PickerInput>,
+    #[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+    e2e_picker_start: Option<PathBuf>,
+    #[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+    e2e_delay_reconcile: bool,
+    #[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+    e2e_trash: Option<PathBuf>,
     show_stale_files: bool,
     show_help: bool,
     #[cfg(target_os = "macos")]
@@ -479,6 +477,14 @@ struct App {
     library_panel: library_ui::Panel,
     #[cfg(target_os = "macos")]
     sdk: sdk::Panel,
+}
+
+#[cfg(target_os = "macos")]
+struct ScheduledCleanup {
+    due: chrono::DateTime<chrono::Utc>,
+    deadline: std::time::Instant,
+    root: PathBuf,
+    confirmation: Confirmation,
 }
 
 impl App {
@@ -501,6 +507,8 @@ impl App {
             removing,
             progress: None,
             review_progress: None,
+            #[cfg(target_os = "macos")]
+            resume_list_focus: None,
         });
         std::thread::spawn(move || {
             let _ = tx.send(work());
@@ -555,6 +563,8 @@ impl App {
                 return;
             }
         };
+        #[cfg(target_os = "macos")]
+        let resume_list_focus = job.resume_list_focus;
         self.job = None;
         match result {
             Outcome::Scan(Ok(result)) => {
@@ -567,6 +577,7 @@ impl App {
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    self.file_trash.scanned_root(&result.root);
                     self.projects.refresh(&result);
                     if let Some(path) = self.home.requested_project.take() {
                         self.projects.open_project(path);
@@ -605,24 +616,30 @@ impl App {
                 self.rebuild();
             }
             #[cfg(target_os = "macos")]
-            Outcome::WorkspaceUpdate(result) => self.apply_workspace_update(result),
+            Outcome::WorkspaceUpdate(result) => {
+                let applied = result.is_ok();
+                self.apply_workspace_update(result);
+                if applied && self.screen == shell::Screen::Workspace {
+                    self.workspace_focus_to_restore =
+                        resume_list_focus.filter(|id| self.file_trash.focused_row() == Some(*id));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Outcome::FileTrash(result) => self.finish_file_trash(result),
+            #[cfg(target_os = "macos")]
+            Outcome::FileRestore(result) => self.finish_file_restore(result),
             Outcome::Search(Ok(result)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.file_trash.search_revision += 1;
+                    self.file_trash.clear_selection();
+                }
                 self.matches = result.matches;
                 self.omitted_matches = result.omitted_matches;
                 self.view = View::Search;
                 self.rebuild();
             }
-            Outcome::Stale(Ok(result)) => self.stale_files.report = Some(result),
-            Outcome::Stale(Err(err)) => {
-                self.stale_files.error = format!(
-                    "{} · {err:#}",
-                    text(
-                        self.japanese_reasons,
-                        "古いファイルの検索に失敗しました",
-                        "Could not search for old files"
-                    )
-                )
-            }
+            Outcome::Stale(result) => self.stale_files.finish(result, self.japanese_reasons),
             Outcome::AppStorage(result) => {
                 #[cfg(target_os = "macos")]
                 self.library_panel.scanned(&result);
@@ -705,7 +722,7 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let needs_scan = true;
                 if needs_scan {
-                    self.refresh(ctx, false);
+                    self.start_scan(ctx, false, false);
                 }
                 self.cleanup_receipt = Some(results);
             }
@@ -757,6 +774,10 @@ impl App {
                 if self.browse_root.is_some() {
                     self.browse_folders = false;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    self.scheduled_cleanup = None;
+                }
                 self.browse_root = None;
                 self.profile = profile_for(&scope.roots, &scope.policy, &scope.sources);
                 self.kube_context = self
@@ -790,6 +811,10 @@ impl App {
                 if self.browse_root.is_some() {
                     self.browse_folders = false;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    self.scheduled_cleanup = None;
+                }
                 self.browse_root = None;
                 if let Some(index) = self.profile.roots.iter().position(|root| *root == path) {
                     self.index = index;
@@ -807,17 +832,31 @@ impl App {
     }
 
     fn settings_changed(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.scheduled_cleanup = None;
+        }
         self.profile_name = None;
         self.baseline.clear();
     }
 
     fn refresh(&mut self, ctx: &egui::Context, record: bool) {
+        self.start_scan(ctx, record, true);
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context, record: bool, show_workspace: bool) {
         if self.job.is_some() {
             return;
         }
         #[cfg(target_os = "macos")]
-        self.navigate(shell::Screen::Workspace);
+        if show_workspace {
+            self.navigate(shell::Screen::Workspace);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = show_workspace;
         self.cleanup_receipt = None;
+        #[cfg(target_os = "macos")]
+        self.file_trash.reset_workspace();
         self.marked.clear();
         self.matches.clear();
         if self.view == View::Search {
@@ -887,22 +926,21 @@ impl App {
 
     #[cfg(target_os = "macos")]
     fn poll_workspace_events(&mut self, ctx: &egui::Context) {
-        if self.screen != shell::Screen::Workspace
-            || self.job.is_some()
-            || self.confirmation.is_some()
-        {
+        if self.job.is_some() || self.confirmation.is_some() {
             return;
         }
-        let (Some(scan), Some(watch)) = (&self.scan, &self.workspace_watch) else {
+        let Some(scan) = &self.scan else {
             return;
         };
-        if scan.root != watch.root() {
-            return;
+        let mut changes = std::mem::take(&mut self.file_trash.changes);
+        if let Some(watch) = &self.workspace_watch {
+            if scan.root == watch.root() {
+                changes.merge(watch.take());
+            }
         }
-        let changes = watch.take();
         if changes.rescan {
             let receipt = self.cleanup_receipt.take();
-            self.refresh(ctx, false);
+            self.start_scan(ctx, false, false);
             self.cleanup_receipt = receipt;
         } else if !changes.directories.is_empty() {
             let Some(snapshot) = scan.snapshot.clone() else {
@@ -913,6 +951,12 @@ impl App {
             let kept = scan.kept.clone();
             let files = scan.files.clone();
             let matches = self.matches.clone();
+            let resume_list_focus = self
+                .file_trash
+                .focused_row()
+                .filter(|id| ctx.memory(|memory| memory.has_focus(*id)));
+            #[cfg(feature = "desktop-e2e")]
+            let delay_reconcile = self.e2e_delay_reconcile;
             self.spawn(
                 ctx,
                 text(
@@ -922,6 +966,10 @@ impl App {
                 ),
                 false,
                 move || {
+                    #[cfg(feature = "desktop-e2e")]
+                    if delay_reconcile {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     Outcome::WorkspaceUpdate(Scan::reconcile(
                         &snapshot,
                         &root,
@@ -933,7 +981,48 @@ impl App {
                     ))
                 },
             );
+            if let Some(job) = &mut self.job {
+                job.resume_list_focus = resume_list_focus;
+            }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_scheduled_cleanup(&mut self, ctx: &egui::Context, now: std::time::Instant) {
+        let Some(scheduled) = &self.scheduled_cleanup else {
+            return;
+        };
+        let wait = scheduled.deadline.saturating_duration_since(now);
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        if self.job.is_some()
+            || self.confirmation.is_some()
+            || ctx.input(|input| input.viewport().close_requested())
+        {
+            return;
+        }
+        if self.browse_root.is_some()
+            || self
+                .scan
+                .as_ref()
+                .is_none_or(|scan| scan.root != scheduled.root)
+        {
+            self.scheduled_cleanup = None;
+            return;
+        }
+        let scheduled = self.scheduled_cleanup.take().unwrap();
+        self.spawn(
+            ctx,
+            text(
+                self.japanese_reasons,
+                "予約した掃除を実行中…",
+                "Running scheduled cleanup…",
+            ),
+            true,
+            move || Outcome::Removal(scheduled.confirmation.remove(&scheduled.root, true)),
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1193,6 +1282,9 @@ impl App {
         }
         self.rows
             .sort_by(|a, b| b.order.cmp(&a.order).then(a.name.cmp(&b.name)));
+        #[cfg(target_os = "macos")]
+        self.file_trash
+            .retain_visible(&self.rows, self.view, &self.location);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1316,6 +1408,10 @@ impl App {
             return;
         }
         self.index = index;
+        #[cfg(target_os = "macos")]
+        {
+            self.scheduled_cleanup = None;
+        }
         self.cleanup_receipt = None;
         self.refresh(ctx, true);
     }
@@ -1712,6 +1808,8 @@ impl App {
         if self.scan.is_none() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.file_trash_controls(ui);
         ui.horizontal(|ui| {
             let mut selected = self.view;
             ui.selectable_value(
@@ -2003,6 +2101,10 @@ impl App {
         });
         ui.separator();
         let mut row_action = None;
+        #[cfg(target_os = "macos")]
+        let mut trash_now = false;
+        #[cfg(target_os = "macos")]
+        let file_trash_root = self.file_trash_root().map(Path::to_path_buf);
         let mut enter = None;
         #[cfg(not(target_os = "macos"))]
         let mut missing = BTreeSet::new();
@@ -2046,104 +2148,210 @@ impl App {
                             }
                         }
                     }
-                    let line = ui.horizontal(|ui| {
-                        if candidates {
-                            if let Some(path) = row.path.as_ref().filter(|_| row.removable) {
-                                let mut checked = self.marked.contains(path);
-                                if ui
-                                    .checkbox(&mut checked, "")
+                    let row_id = ui.make_persistent_id((row.item_path(), &row.name));
+                    let line = ui
+                        .scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
+                            ui.horizontal(|ui| {
+                                if candidates {
+                                    if let Some(path) = row.path.as_ref().filter(|_| row.removable)
+                                    {
+                                        let mut checked = self.marked.contains(path);
+                                        if ui
+                                            .checkbox(&mut checked, "")
+                                            .on_hover_text(text(
+                                                self.japanese_reasons,
+                                                "削除内容の確認に含める",
+                                                "Include in cleanup review",
+                                            ))
+                                            .changed()
+                                        {
+                                            if checked {
+                                                self.marked.insert(path.clone());
+                                            } else {
+                                                self.marked.remove(path);
+                                            }
+                                            self.focused = Some(index);
+                                        }
+                                    } else {
+                                        ui.add_space(23.0);
+                                    }
+                                }
+                                ui.add_sized(
+                                    [136.0, 23.0],
+                                    egui::Label::new(display_size(
+                                        &row.size,
+                                        self.japanese_reasons,
+                                    ))
+                                    .truncate(),
+                                );
+                                let updated = if row.item_path().is_some() {
+                                    modified_label(row.modified_at, self.japanese_reasons)
+                                } else {
+                                    "—".into()
+                                };
+                                ui.add_sized([145.0, 23.0], egui::Label::new(&updated).truncate())
                                     .on_hover_text(text(
                                         self.japanese_reasons,
-                                        "削除内容の確認に含める",
-                                        "Include in cleanup review",
-                                    ))
-                                    .changed()
-                                {
-                                    if checked {
-                                        self.marked.insert(path.clone());
-                                    } else {
-                                        self.marked.remove(path);
+                                        "項目自体の最終更新日時",
+                                        "Last modification time of the item itself",
+                                    ));
+                                if show_delta {
+                                    ui.add_sized(
+                                        [90.0, 23.0],
+                                        egui::Label::new(&row.change).truncate(),
+                                    );
+                                }
+                                if candidates {
+                                    let status = match (&row.blocked_reason, self.japanese_reasons)
+                                    {
+                                        (Some(reason), true) => {
+                                            format!("保留: {}", reason.text(true))
+                                        }
+                                        (Some(reason), false) => format!("Blocked: {reason}"),
+                                        (None, true)
+                                            if row.removable || row.external_target.is_some() =>
+                                        {
+                                            "確認へ進めます".into()
+                                        }
+                                        (None, false)
+                                            if row.removable || row.external_target.is_some() =>
+                                        {
+                                            "Ready to review".into()
+                                        }
+                                        (None, true) => "ターミナルで確認".into(),
+                                        (None, false) => "Review in terminal".into(),
+                                    };
+                                    let mut label = RichText::new(&status);
+                                    if row.blocked_reason.is_some() {
+                                        label = label.color(Color32::from_rgb(134, 66, 35));
                                     }
+                                    ui.add_sized([220.0, 23.0], egui::Label::new(label).truncate())
+                                        .on_hover_text(status);
+                                }
+                                if row.folder {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::paint(
+                                        ui,
+                                        rect,
+                                        icons::Icon::Folder,
+                                        ui.visuals().weak_text_color(),
+                                    );
+                                }
+                                let selected = self.focused == Some(index);
+                                #[cfg(target_os = "macos")]
+                                let selected = if file_trash_root.is_some() {
+                                    row.path.as_ref().is_some_and(|path| {
+                                        self.file_trash.selected.contains_key(path)
+                                    })
+                                } else {
+                                    selected
+                                };
+                                let response = ui.selectable_label(selected, &row.name);
+                                #[cfg(target_os = "macos")]
+                                if self.workspace_focus_to_restore == Some(response.id)
+                                    && response.enabled()
+                                    && response.interact_rect.is_positive()
+                                    && ui.memory(|memory| {
+                                        memory.focused().is_none()
+                                            && memory.top_modal_layer().is_none()
+                                    })
+                                {
+                                    response.request_focus();
+                                }
+                                #[cfg(all(target_os = "macos", feature = "desktop-e2e"))]
+                                if let Some(path) = &row.path {
+                                    native_e2e::track(&response, &display(path));
+                                }
+                                if response.clicked() || response.secondary_clicked() {
                                     self.focused = Some(index);
                                 }
-                            } else {
-                                ui.add_space(23.0);
-                            }
-                        }
-                        ui.add_sized(
-                            [136.0, 23.0],
-                            egui::Label::new(display_size(&row.size, self.japanese_reasons))
-                                .truncate(),
-                        );
-                        let updated = if row.item_path().is_some() {
-                            modified_label(row.modified_at, self.japanese_reasons)
-                        } else {
-                            "—".into()
-                        };
-                        ui.add_sized([145.0, 23.0], egui::Label::new(&updated).truncate())
-                            .on_hover_text(text(
-                                self.japanese_reasons,
-                                "項目自体の最終更新日時",
-                                "Last modification time of the item itself",
-                            ));
-                        if show_delta {
-                            ui.add_sized([90.0, 23.0], egui::Label::new(&row.change).truncate());
-                        }
-                        if candidates {
-                            let status = match (&row.blocked_reason, self.japanese_reasons) {
-                                (Some(reason), true) => format!("保留: {}", reason.text(true)),
-                                (Some(reason), false) => format!("Blocked: {reason}"),
-                                (None, true) if row.removable || row.external_target.is_some() => {
-                                    "確認へ進めます".into()
-                                }
-                                (None, false) if row.removable || row.external_target.is_some() => {
-                                    "Ready to review".into()
-                                }
-                                (None, true) => "ターミナルで確認".into(),
-                                (None, false) => "Review in terminal".into(),
-                            };
-                            let mut label = RichText::new(&status);
-                            if row.blocked_reason.is_some() {
-                                label = label.color(Color32::from_rgb(134, 66, 35));
-                            }
-                            ui.add_sized([220.0, 23.0], egui::Label::new(label).truncate())
-                                .on_hover_text(status);
-                        }
-                        if row.folder {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
-                            icons::paint(
-                                ui,
-                                rect,
-                                icons::Icon::Folder,
-                                ui.visuals().weak_text_color(),
-                            );
-                        }
-                        let response = ui.selectable_label(self.focused == Some(index), &row.name);
-                        if response.clicked() || response.secondary_clicked() {
-                            self.focused = Some(index);
-                        }
-                        if !candidates && row.folder && response.clicked() {
-                            enter = row.path.clone();
-                        }
-                        response
-                    });
+                                response
+                            })
+                        })
+                        .inner;
+                    #[cfg(target_os = "macos")]
+                    let (focus_id, name_has_focus) = (line.inner.id, line.inner.has_focus());
                     let response = line
                         .response
                         .interact(egui::Sense::click())
                         .union(line.inner);
-                    if let Some(action) = item_menu::show(
+                    #[cfg(target_os = "macos")]
+                    let open = {
+                        let (standard_click, enter_pressed) = ui.input(|input| {
+                            (
+                                !input.modifiers.mac_cmd && !input.modifiers.shift,
+                                input.key_pressed(egui::Key::Enter),
+                            )
+                        });
+                        standard_click
+                            && (response.double_clicked() || enter_pressed && name_has_focus)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let open = response.clicked();
+                    if !candidates && row.folder && open {
+                        enter = row.path.clone();
+                    }
+                    #[cfg(target_os = "macos")]
+                    let can_trash = file_trash_root.as_ref().is_some_and(|root| {
+                        row.path
+                            .as_ref()
+                            .is_some_and(|path| file_trash::allowed(root, path))
+                    });
+                    #[cfg(target_os = "macos")]
+                    if can_trash && (response.clicked() || response.secondary_clicked()) {
+                        self.focused = Some(index);
+                        ui.memory_mut(|memory| memory.request_focus(focus_id));
+                        self.file_trash.select(
+                            &self.rows,
+                            index,
+                            file_trash_root.as_deref().unwrap(),
+                            ui.input(|input| input.modifiers),
+                            response.secondary_clicked(),
+                            focus_id,
+                        );
+                    }
+                    #[cfg(target_os = "macos")]
+                    let extra = |ui: &mut egui::Ui| {
+                        if can_trash {
+                            let trash = ui.add_enabled(
+                                self.job.is_none(),
+                                egui::Button::new(text(
+                                    self.japanese_reasons,
+                                    "ゴミ箱に入れる",
+                                    "Move to Trash",
+                                ))
+                                .shortcut_text("⌘⌫"),
+                            );
+                            #[cfg(feature = "desktop-e2e")]
+                            native_e2e::track(&trash, "context-move-to-trash");
+                            if trash.clicked() {
+                                trash_now = true;
+                                ui.close();
+                            }
+                        }
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let extra = |_: &mut egui::Ui| {};
+                    if let Some(action) = item_menu::show_with_extra(
                         &response,
                         self.japanese_reasons,
                         row.item_path().is_some(),
                         row.removable || row.external_target.is_some(),
                         self.job.is_some(),
+                        extra,
                     ) {
                         self.focused = Some(index);
                         row_action = Some((index, action));
                     }
                 }
             });
+        #[cfg(target_os = "macos")]
+        if trash_now {
+            self.trash_selected(ui.ctx());
+        }
         #[cfg(not(target_os = "macos"))]
         if !missing.is_empty() {
             if let Some(scan) = &mut self.scan {
@@ -2383,6 +2591,8 @@ impl App {
         if let Some(confirmation) = &self.confirmation {
             let mut delete = false;
             let mut close = false;
+            #[cfg(target_os = "macos")]
+            let mut schedule = false;
             let dialog = egui::Modal::new(egui::Id::new("delete-review"))
                 .frame(modal_frame(ctx))
                 .show(ctx, |ui| {
@@ -2463,7 +2673,7 @@ impl App {
                         });
                     }
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         #[cfg(target_os = "macos")]
                         {
                             close = controls::button(
@@ -2478,6 +2688,16 @@ impl App {
                             } else {
                                 controls::button(ui, text(self.japanese_reasons, "選択した項目をゴミ箱へ", "Move selected to Trash"), true, true)
                             }.clicked();
+                            if !self.permanent_cleanup && self.scheduled_cleanup.is_none() {
+                                schedule = controls::button(
+                                    ui,
+                                    text(self.japanese_reasons, "15分後にゴミ箱へ", "Move to Trash in 15 min"),
+                                    false,
+                                    true,
+                                )
+                                .on_hover_text(text(self.japanese_reasons, "Still が起動中に一度実行します。変更された項目は保留します。", "Runs once while Still is open. Changed items are held."))
+                                .clicked();
+                            }
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
@@ -2503,7 +2723,24 @@ impl App {
                 });
             if close || dialog.should_close() {
                 self.confirmation = None;
-            } else if delete {
+                #[cfg(target_os = "macos")]
+                ctx.request_repaint();
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if schedule {
+                if let (Some(scan), Some(confirmation)) = (&self.scan, self.confirmation.take()) {
+                    self.scheduled_cleanup = Some(ScheduledCleanup {
+                        due: chrono::Utc::now() + chrono::TimeDelta::minutes(15),
+                        deadline: std::time::Instant::now()
+                            + std::time::Duration::from_secs(15 * 60),
+                        root: scan.root.clone(),
+                        confirmation,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            if delete {
                 let Some(root) = self.scan.as_ref().map(|scan| scan.root.clone()) else {
                     self.confirmation = None;
                     return;
@@ -2564,7 +2801,13 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
         #[cfg(target_os = "macos")]
-        self.poll_workspace_events(ctx);
+        {
+            self.poll_stale_picker(ctx);
+            if !self.stale_files.picker_pending() {
+                self.poll_scheduled_cleanup(ctx, std::time::Instant::now());
+                self.poll_workspace_events(ctx);
+            }
+        }
         if self.job.as_ref().is_some_and(|job| job.removing)
             && ctx.input(|i| i.viewport().close_requested())
         {
@@ -2572,10 +2815,13 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "macos")]
-        self.desktop_shell(ui);
+        {
+            self.desktop_shell(ui, _frame);
+            self.workspace_focus_to_restore = None;
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let panel = egui::CentralPanel::default();
@@ -2703,6 +2949,8 @@ impl eframe::App for App {
             });
         }
         self.dialogs(&ctx);
+        #[cfg(target_os = "macos")]
+        self.file_trash_shortcuts(&ctx);
     }
 }
 
@@ -2710,9 +2958,76 @@ impl eframe::App for App {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn background_cleanup_only_starts_when_due_and_holds_changed_contents() -> Result<()> {
+        use super::super::artifacts::Policy;
+        use std::fs;
+        use std::time::Duration;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let output = root.join("nested/project/cache");
+        fs::create_dir_all(&output)?;
+        let file = output.join("output.bin");
+        fs::write(&file, b"original")?;
+        let policy = Arc::new(Policy {
+            roots: vec![root.clone()],
+            outputs: vec![output.clone()],
+            docker_context: None,
+        });
+        let (inventory, snapshot) = inventory::live::Snapshot::scan(&root, 2, None)?;
+        let files = super::super::artifacts::file_candidates(&inventory, &policy);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].row.path, output);
+        let confirmation = Confirmation::prepare(Arc::clone(&policy), vec![output])?;
+        let deadline = std::time::Instant::now();
+        let due = chrono::Utc::now() - chrono::TimeDelta::days(1);
+        let mut app = App {
+            screen: shell::Screen::Overview,
+            location: root.clone(),
+            scan: Some(Scan {
+                directories: folder_index::Directories::from_inventory(&root, inventory),
+                root: root.clone(),
+                policy,
+                previous: None,
+                recorded: false,
+                files,
+                external: vec![],
+                notes: vec![],
+                kept: Some(keep::KeepRules::default()),
+                snapshot: Some(Arc::new(snapshot)),
+            }),
+            scheduled_cleanup: Some(ScheduledCleanup {
+                due,
+                deadline,
+                root,
+                confirmation,
+            }),
+            ..App::default()
+        };
+        let ctx = egui::Context::default();
+        app.poll_scheduled_cleanup(&ctx, deadline - Duration::from_secs(1));
+        assert!(app.job.is_none() && app.scheduled_cleanup.is_some());
+
+        fs::write(&file, b"changed after review")?;
+        app.poll_scheduled_cleanup(&ctx, deadline);
+        assert!(app.scheduled_cleanup.is_none());
+        assert!(app.screen == shell::Screen::Overview);
+        let job = app.job.as_ref().expect("scheduled cleanup to start");
+        assert!(job.removing);
+        let Outcome::Removal(receipt) = job.result.recv_timeout(Duration::from_secs(5))? else {
+            anyhow::bail!("Expected a scheduled cleanup receipt");
+        };
+        assert!(receipt.to_trash);
+        assert_eq!(receipt.held, 1);
+        assert_eq!(fs::read(&file)?, b"changed after review");
+        Ok(())
+    }
+
     #[test]
     fn old_file_search_includes_build_outputs_by_default() {
-        assert!(StaleFiles::default().include_outputs);
+        assert!(old_files::Panel::default().include_outputs);
     }
 
     #[test]
@@ -2772,6 +3087,8 @@ mod tests {
                 removing: true,
                 progress: None,
                 review_progress: None,
+                #[cfg(target_os = "macos")]
+                resume_list_focus: None,
             }),
             query: "keep this search".into(),
             marked: BTreeSet::from([PathBuf::from("confirmed-output")]),

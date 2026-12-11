@@ -14,6 +14,17 @@ pub(super) fn show(
     can_remove: bool,
     busy: bool,
 ) -> Option<Action> {
+    show_with_extra(response, ja, has_path, can_remove, busy, |_| {})
+}
+
+pub(super) fn show_with_extra(
+    response: &egui::Response,
+    ja: bool,
+    has_path: bool,
+    can_remove: bool,
+    busy: bool,
+    mut extra: impl FnMut(&mut egui::Ui),
+) -> Option<Action> {
     let mut action = None;
     response.context_menu(|ui| {
         #[cfg(target_os = "macos")]
@@ -27,6 +38,7 @@ pub(super) fn show(
         }
         #[cfg(not(target_os = "macos"))]
         let _ = has_path;
+        extra(ui);
         if ui
             .add_enabled(
                 can_remove && !busy,

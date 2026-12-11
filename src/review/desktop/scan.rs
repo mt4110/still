@@ -195,10 +195,14 @@ impl Scan {
         }
         matches.retain_mut(|row| {
             if row.is_dir {
-                return inventory
+                if let Ok(index) = inventory
                     .directories
                     .binary_search_by(|dir| dir.path.cmp(&row.path))
-                    .is_ok();
+                {
+                    row.usage = inventory.directories[index].usage.clone();
+                    return true;
+                }
+                return false;
             }
             if !row.path.ancestors().any(|path| changed.contains(path)) {
                 return true;
@@ -208,7 +212,14 @@ impl Scan {
                     row.usage = inventory::Usage::file(&metadata);
                     true
                 }
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => true,
+                Err(error)
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    true
+                }
                 _ => false,
             }
         });
