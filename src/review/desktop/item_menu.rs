@@ -7,6 +7,7 @@ pub(super) enum Action {
     Check,
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn show(
     response: &egui::Response,
     ja: bool,
